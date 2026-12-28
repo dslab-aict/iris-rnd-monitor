@@ -441,8 +441,123 @@ def find_url_in_text(text: str) -> str:
     return build_iris_detail_link_from_text(text or "")
 
 
+# Playwright raises generic Error instances whose message says the document was swapped
+# mid-read. Those are transient: wait for the new document and retry the read.
+NAVIGATION_ERROR_HINTS = (
+    "unable to retrieve content",
+    "page is navigating",
+    "execution context was destroyed",
+    "most likely because of a navigation",
+    "frame was detached",
+    "cannot find context with specified id",
+)
+
+
+def is_transient_navigation_error(exc: BaseException) -> bool:
+    message = str(exc).lower()
+    return any(hint in message for hint in NAVIGATION_ERROR_HINTS)
+
+
+def safe_goto(
+    page,
+    url: str,
+    timeout: int = 60000,
+    retries: int = 2,
+    retry_delay: float = 2.0,
+    settle_timeout_ms: int = 5000,
+) -> bool:
+    """Navigate with `domcontentloaded` and retry transient failures.
+
+    `networkidle` is only waited for as a short best-effort settle because long-lived
+    connections on the IRIS page can keep the network busy forever. Returns True when a
+    navigation succeeded, False after all attempts failed.
+    """
+    attempts = max(1, retries + 1)
+    last_exc: BaseException | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+            if settle_timeout_ms > 0:
+                try:
+                    page.wait_for_load_state("networkidle", timeout=settle_timeout_ms)
+                except Exception:
+                    pass
+            return True
+        except Exception as exc:
+            last_exc = exc
+            print(f"[warn] goto attempt {attempt}/{attempts} failed url={url}: {exc}")
+            if attempt < attempts:
+                time.sleep(retry_delay * attempt)
+    print(f"[warn] goto failed url={url}: {last_exc}")
+    return False
+
+
+def safe_content(page, retries: int = 4, delay: float = 0.5) -> str:
+    """Read `page.content()`, waiting and retrying while the page is mid-navigation."""
+    last_exc: BaseException | None = None
+    for attempt in range(1, max(1, retries) + 1):
+        try:
+            return page.content()
+        except Exception as exc:
+            last_exc = exc
+            if not is_transient_navigation_error(exc):
+                raise
+            print(f"[warn] content attempt {attempt}/{retries} failed: {exc}")
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=10000)
+            except Exception:
+                pass
+            time.sleep(delay * attempt)
+    raise last_exc
+
+
+def wait_for_load_state_quiet(page, state: str = "domcontentloaded", timeout_ms: int = 15000) -> None:
+    """Wait for a load state without letting a timeout abort the scrape."""
+    try:
+        page.wait_for_load_state(state, timeout=timeout_ms)
+    except Exception:
+        pass
+
+
+def load_list_page(page, page_no: int, delay: float = 0.5) -> bool:
+    """Open list page `page_no` via pageIndex URL, falling back to a paginator click.
+
+    Returns True when the page shows parseable list records.
+    """
+    target_url = build_page_url(page_no)
+    html_after_url = ""
+    if safe_goto(page, target_url):
+        try:
+            html_after_url = safe_content(page)
+        except Exception as exc:
+            print(f"[warn] list content failed page={page_no} url={target_url}: {exc}")
+        recs_after_url = parse_list_records(html_after_url, page.url) if html_after_url else []
+        still_first = "현재 페이지 1/" in "\n".join(html_to_lines(html_after_url)) if html_after_url else False
+        # If pageIndex URL did not move the list, try clicking the numbered paginator.
+        if recs_after_url and not (page_no > 1 and still_first):
+            return True
+
+    if not safe_goto(page, BASE_URL):
+        return False
+    try:
+        result = page.evaluate(click_page_js(), page_no)
+        print(f"[info] pagination click page={page_no} result={json.dumps(result, ensure_ascii=False)}")
+    except Exception as exc:
+        print(f"[warn] pagination click failed page={page_no}: {exc}")
+        return False
+    wait_for_load_state_quiet(page, "domcontentloaded", 15000)
+    wait_for_load_state_quiet(page, "networkidle", 15000)
+    time.sleep(delay)
+    try:
+        final_html = safe_content(page)
+    except Exception as exc:
+        print(f"[warn] list content failed after pagination click page={page_no}: {exc}")
+        return False
+    return bool(parse_list_records(final_html, page.url))
+
+
 def scrape_playwright_full(max_pages: int, debug_dir: Path, headless: bool = True) -> list[Announcement]:
-    from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+    from playwright.sync_api import sync_playwright
 
     debug_dir.mkdir(parents=True, exist_ok=True)
     detailed: list[Announcement] = []
@@ -454,79 +569,87 @@ def scrape_playwright_full(max_pages: int, debug_dir: Path, headless: bool = Tru
             user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
         )
         page = context.new_page()
-        page.goto(BASE_URL, wait_until="networkidle", timeout=60000)
-        first_html = page.content()
+        if not safe_goto(page, BASE_URL):
+            context.close()
+            browser.close()
+            raise RuntimeError(f"unable to load IRIS list page: {BASE_URL}")
+        first_html = safe_content(page)
         total_pages = extract_total_pages(first_html)
         if max_pages and max_pages > 0:
             total_pages = min(total_pages, max_pages)
         print(f"[info] playwright total_pages={total_pages}")
 
         for page_no in range(1, total_pages + 1):
-            if page_no > 1:
-                target_url = build_page_url(page_no)
-                page.goto(target_url, wait_until="networkidle", timeout=60000)
-                html_after_url = page.content()
-                recs_after_url = parse_list_records(html_after_url, page.url)
-                # If pageIndex URL did not move the list, try clicking the numbered paginator.
-                if not recs_after_url or (page_no > 1 and "현재 페이지 1/" in "\n".join(html_to_lines(html_after_url))):
-                    page.goto(BASE_URL, wait_until="networkidle", timeout=60000)
-                    result = page.evaluate(click_page_js(), page_no)
-                    print(f"[info] pagination click page={page_no} result={json.dumps(result, ensure_ascii=False)}")
-                    page.wait_for_load_state("networkidle", timeout=15000)
+            if page_no > 1 and not load_list_page(page, page_no):
+                print(f"[warn] skipping list page={page_no}: could not load list")
+                continue
 
-            list_html = page.content()
+            try:
+                list_html = safe_content(page)
+            except Exception as exc:
+                print(f"[warn] skipping list page={page_no}: content failed: {exc}")
+                continue
             (debug_dir / f"debug_iris_list_page{page_no}.html").write_text(list_html, encoding="utf-8")
             list_records = parse_list_records(list_html, page.url)
             print(f"[info] list page={page_no} records={len(list_records)} url={page.url}")
+            if not list_records:
+                print(f"[warn] no records parsed on page={page_no}; skipping")
+                continue
 
+            consecutive_list_failures = 0
             for idx, record in enumerate(list_records, start=1):
-                # Reopen list page before every click, because detail pages can mutate history/state.
-                if page_no == 1:
-                    page.goto(BASE_URL, wait_until="networkidle", timeout=60000)
-                else:
-                    page.goto(build_page_url(page_no), wait_until="networkidle", timeout=60000)
-                    page_html_check = page.content()
-                    if not parse_list_records(page_html_check, page.url):
-                        page.goto(BASE_URL, wait_until="networkidle", timeout=60000)
-                        page.evaluate(click_page_js(), page_no)
-                        page.wait_for_load_state("networkidle", timeout=15000)
-
-                before_url = page.url
-                click_result = page.evaluate(click_title_js(), record.title)
-                click_json = json.dumps(click_result, ensure_ascii=False)
-                pre_click_link = build_iris_detail_link_from_text(click_json)
-                print(f"[info] detail click page={page_no} item={idx} clicked={click_result.get('clicked')} pre_link={pre_click_link or '-'} title={record.title[:60]}")
-                if not click_result.get("clicked"):
-                    detailed.append(record)
-                    continue
+                pre_click_link = ""
                 try:
-                    page.wait_for_load_state("networkidle", timeout=15000)
-                except PlaywrightTimeoutError:
-                    pass
-                time.sleep(0.6)
-                detail_html = page.content()
-                detail_url = page.url
-                # If content did not change meaningfully, still save debug and keep list fields.
-                (debug_dir / f"debug_iris_detail_p{page_no}_i{idx}.html").write_text(detail_html, encoding="utf-8")
-                share_link = pre_click_link or extract_detail_link_from_html(detail_html, detail_url)
-                if not share_link:
-                    try:
-                        share_result = page.evaluate(click_link_share_js())
-                        print(f"[info] link share page={page_no} item={idx} result={json.dumps(share_result, ensure_ascii=False)}")
-                        time.sleep(0.4)
-                        share_html = page.content()
-                        share_text = page.locator("body").inner_text(timeout=3000)
-                        (debug_dir / f"debug_iris_share_p{page_no}_i{idx}.html").write_text(share_html, encoding="utf-8")
-                        share_link = find_url_in_text(share_text) or extract_detail_link_from_html(share_html, detail_url)
-                    except Exception as exc:
-                        print(f"[warn] link share extraction failed page={page_no} item={idx}: {exc}")
-                final_link = share_link
-                if not final_link:
-                    print(f"[warn] no valid ancmId found page={page_no} item={idx}; leaving link blank instead of writing malformed URL")
-                if detail_url == before_url and record.title in "\n".join(html_to_lines(detail_html)) and len(parse_list_records(detail_html, detail_url)) >= len(list_records):
-                    detailed.append(replace(record, link=final_link))
-                else:
-                    detailed.append(merge_records(record, detail_html, final_link))
+                    # Reopen list page before every click, because detail pages can mutate history/state.
+                    if not load_list_page(page, page_no):
+                        consecutive_list_failures += 1
+                        print(f"[warn] list reopen failed page={page_no} item={idx}; keeping list-level record title={record.title[:60]}")
+                        detailed.append(record)
+                        if consecutive_list_failures >= 3:
+                            remaining = list_records[idx:]
+                            print(f"[warn] list reopen failed {consecutive_list_failures} times on page={page_no}; keeping remaining {len(remaining)} list records without detail")
+                            detailed.extend(remaining)
+                            break
+                        continue
+                    consecutive_list_failures = 0
+
+                    before_url = page.url
+                    click_result = page.evaluate(click_title_js(), record.title)
+                    click_json = json.dumps(click_result, ensure_ascii=False)
+                    pre_click_link = build_iris_detail_link_from_text(click_json)
+                    print(f"[info] detail click page={page_no} item={idx} clicked={click_result.get('clicked')} pre_link={pre_click_link or '-'} title={record.title[:60]}")
+                    if not click_result.get("clicked"):
+                        detailed.append(record)
+                        continue
+                    wait_for_load_state_quiet(page, "domcontentloaded", 15000)
+                    wait_for_load_state_quiet(page, "networkidle", 15000)
+                    time.sleep(0.6)
+                    detail_html = safe_content(page)
+                    detail_url = page.url
+                    # If content did not change meaningfully, still save debug and keep list fields.
+                    (debug_dir / f"debug_iris_detail_p{page_no}_i{idx}.html").write_text(detail_html, encoding="utf-8")
+                    share_link = pre_click_link or extract_detail_link_from_html(detail_html, detail_url)
+                    if not share_link:
+                        try:
+                            share_result = page.evaluate(click_link_share_js())
+                            print(f"[info] link share page={page_no} item={idx} result={json.dumps(share_result, ensure_ascii=False)}")
+                            time.sleep(0.4)
+                            share_html = safe_content(page)
+                            share_text = page.locator("body").inner_text(timeout=3000)
+                            (debug_dir / f"debug_iris_share_p{page_no}_i{idx}.html").write_text(share_html, encoding="utf-8")
+                            share_link = find_url_in_text(share_text) or extract_detail_link_from_html(share_html, detail_url)
+                        except Exception as exc:
+                            print(f"[warn] link share extraction failed page={page_no} item={idx}: {exc}")
+                    final_link = share_link
+                    if not final_link:
+                        print(f"[warn] no valid ancmId found page={page_no} item={idx}; leaving link blank instead of writing malformed URL")
+                    if detail_url == before_url and record.title in "\n".join(html_to_lines(detail_html)) and len(parse_list_records(detail_html, detail_url)) >= len(list_records):
+                        detailed.append(replace(record, link=final_link))
+                    else:
+                        detailed.append(merge_records(record, detail_html, final_link))
+                except Exception as exc:
+                    print(f"[warn] detail scrape failed page={page_no} item={idx} title={record.title[:60]}: {exc}")
+                    detailed.append(replace(record, link=pre_click_link) if pre_click_link else record)
 
         context.close()
         browser.close()
